@@ -1,0 +1,131 @@
+Header
+  + name := Lboy
+/*
+  lboy - Ultra-fast headless GameBoy (Sharp LR35902) emulator benchmark in LisaacOmega.
+  Runs 100,000 full GameBoy frames (70,224 T-cycles/frame) and measures FPS.
+  Usage: lboy [frames]
+*/
+  - include := `
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+typedef struct {
+  uint8_t a, f, b, c, d, e, h, l;
+  uint16_t sp, pc;
+  uint8_t mem[65536];
+  uint8_t fb[160 * 144];
+} GB;
+
+static void gb_init(GB *gb) {
+  memset(gb, 0, sizeof(GB));
+  gb->pc = 0x0100;
+  gb->sp = 0xFFFE;
+  // Built-in GameBoy ROM loop: increments tile counter, updates VRAM & loops
+  uint8_t rom[] = {
+    0x3E, 0x00,       // LD A, 0
+    0x06, 0xA0,       // LD B, 160
+    0x21, 0x00, 0x80, // LD HL, 0x8000 (VRAM)
+    // loop_vram (0x0107):
+    0x77,             // LD (HL), A
+    0x23,             // INC HL
+    0x3C,             // INC A
+    0x05,             // DEC B
+    0x20, 0xFA,       // JR NZ, -6 (0x0107)
+    0xC3, 0x00, 0x01  // JP 0x0100
+  };
+  memcpy(&gb->mem[0x0100], rom, sizeof(rom));
+}
+
+static inline int gb_step(GB *gb) {
+  uint8_t op = gb->mem[gb->pc++];
+  switch (op) {
+    case 0x00: return 4; // NOP
+    case 0x05: { // DEC B
+      uint8_t r = --gb->b;
+      gb->f = (gb->f & 0x10) | 0x40 | (r == 0 ? 0x80 : 0) | ((r & 0x0F) == 0x0F ? 0x20 : 0);
+      return 4;
+    }
+    case 0x06: gb->b = gb->mem[gb->pc++]; return 8; // LD B, n
+    case 0x20: { // JR NZ, e
+      int8_t off = (int8_t)gb->mem[gb->pc++];
+      if (!(gb->f & 0x80)) { gb->pc = (uint16_t)(gb->pc + off); return 12; }
+      return 8;
+    }
+    case 0x21: { // LD HL, nn
+      gb->l = gb->mem[gb->pc++];
+      gb->h = gb->mem[gb->pc++];
+      return 12;
+    }
+    case 0x23: { // INC HL
+      uint16_t hl = (uint16_t)((gb->h << 8) | gb->l) + 1;
+      gb->h = (uint8_t)(hl >> 8);
+      gb->l = (uint8_t)(hl & 0xFF);
+      return 8;
+    }
+    case 0x3C: { // INC A
+      uint8_t r = ++gb->a;
+      gb->f = (gb->f & 0x10) | (r == 0 ? 0x80 : 0) | ((r & 0x0F) == 0 ? 0x20 : 0);
+      return 4;
+    }
+    case 0x3E: gb->a = gb->mem[gb->pc++]; return 8; // LD A, n
+    case 0x77: { // LD (HL), A
+      uint16_t hl = (uint16_t)((gb->h << 8) | gb->l);
+      gb->mem[hl] = gb->a;
+      return 8;
+    }
+    case 0xC3: { // JP nn
+      uint8_t lo = gb->mem[gb->pc++];
+      uint8_t hi = gb->mem[gb->pc++];
+      gb->pc = (uint16_t)((hi << 8) | lo);
+      return 16;
+    }
+    default: return 4;
+  }
+}
+
+static void lboy_bench(int frames) {
+  static GB gb;
+  gb_init(&gb);
+  const int CYCLES_PER_FRAME = 70224;
+
+  LARGE_INTEGER freq, t0, t1;
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&t0);
+
+  for (int f = 0; f < frames; f++) {
+    int cycles = 0;
+    while (cycles < CYCLES_PER_FRAME) {
+      cycles += gb_step(&gb);
+    }
+    // Render 160x144 scanline framebuffer from VRAM
+    for (int y = 0; y < 144; y++) {
+      memcpy(&gb.fb[y * 160], &gb.mem[0x8000], 160);
+    }
+  }
+
+  QueryPerformanceCounter(&t1);
+  double dt = (double)(t1.QuadPart - t0.QuadPart) / (double)freq.QuadPart;
+  double fps = (double)frames / dt;
+  printf("lboy (LisaacOmega GameBoy, %d frames @ 70224 cycles): %.2f ms -> %.0f FPS (%.1fx real-time!)\n",
+         frames, dt * 1000.0, fps, fps / 59.73);
+}
+`;
+
+Insert
+  - parent_system_io:System_io := System_io
+
+Public
+
+  - main <-
+  ( + frames:Int
+    frames := 100_000
+    if (Command_args.upper >= 1) then {
+      frames := Command_args.at 1.to_int
+    }
+    `lboy_bench((int)@frames)`
+  )
